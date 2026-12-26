@@ -123,9 +123,9 @@ try {
             exit;
         }
         $type = (new finfo(FILEINFO_MIME_TYPE))->file($file['tmp_name']);
-        if (!in_array($type, ['image/jpeg','image/png'], true) || @getimagesize($file['tmp_name']) === false) {
+        if (!in_array($type, ['image/jpeg','image/png','image/webp'], true) || @getimagesize($file['tmp_name']) === false) {
             http_response_code(400);
-            echo json_encode(['error'=>'Adjunta una captura JPG o PNG.']);
+            echo json_encode(['error'=>'Adjunta una captura JPG, PNG o WEBP.']);
             exit;
         }
         $image = file_get_contents($file['tmp_name']);

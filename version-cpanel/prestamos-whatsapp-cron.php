@@ -260,7 +260,7 @@ try {
                     if (isset($loan->refinance)) {
                         $message = str_replace('Yape o Plin', $voucher['medio'] === 'plin' ? 'Plin' : 'Yape', $message);
                     }
-                    if (!in_array($voucher['imagen_tipo'], ['image/jpeg','image/png'], true)
+                    if (!in_array($voucher['imagen_tipo'], ['image/jpeg','image/png','image/webp'], true)
                         || !is_string($voucher['imagen']) || strlen($voucher['imagen']) > 4000000) {
                         finish($db, (int) $job['id'], 'failed', $phone, $message, 'Imagen de desembolso inválida');
                         exit(1);
