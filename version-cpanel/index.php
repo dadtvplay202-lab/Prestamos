@@ -281,13 +281,6 @@ try {
             }
         }
         $voucherToken = $request->disbursement_voucher ?? null;
-        if (!empty($newRefinancedLoan) && $voucherToken === null) {
-            $db->rollBack();
-            http_response_code(400);
-            header('Content-Type: application/json; charset=utf-8');
-            echo json_encode(['error'=>'Adjunta el comprobante del importe transferido para registrar el refinanciamiento.']);
-            exit;
-        }
         if ($voucherToken !== null) {
             if (!is_string($voucherToken) || !preg_match('/^[a-f0-9]{64}$/D', $voucherToken)
                 || !empty($request->restore)) {
