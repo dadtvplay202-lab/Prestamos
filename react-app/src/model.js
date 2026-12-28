@@ -187,6 +187,30 @@ export function valid(snapshot) {
       && (f.accessSecret === undefined || (typeof f.accessSecret === 'string' && f.accessSecret.length <= 512))
       && (f.whatsappConsent === undefined || typeof f.whatsappConsent === 'boolean'))
     || new Set(snapshot.friends.map(f => f.person)).size !== snapshot.friends.length)) return false;
+  if (snapshot.personalExpenses !== undefined && (!Array.isArray(snapshot.personalExpenses)
+    || !snapshot.personalExpenses.every(e => e && typeof e.id === 'string' && e.id
+      && typeof e.name === 'string' && e.name.trim() && e.name.length <= 120
+      && (e.category === undefined || (typeof e.category === 'string' && e.category.length <= 60))
+      && positive(e.amount) && ['month', 'week', 'fortnight', 'once'].includes(e.frequency)
+      && validDate(e.dueDate) && e.dueDate >= '1900-01-01' && e.dueDate <= '2200-12-31'
+      && (e.notifyWhatsapp === undefined || typeof e.notifyWhatsapp === 'boolean')
+      && (e.notifyDaysBefore === undefined || (Number.isInteger(e.notifyDaysBefore) && e.notifyDaysBefore >= 0 && e.notifyDaysBefore <= 7))
+      && (e.notes === undefined || (typeof e.notes === 'string' && e.notes.length <= 200))
+      && Array.isArray(e.payments) && e.payments.every(p => p && typeof p.id === 'string' && p.id
+        && positive(p.amount) && validDate(p.date)
+        && (p.dueDate === undefined || validDate(p.dueDate))
+        && (p.note === undefined || (typeof p.note === 'string' && p.note.length <= 200))
+        && (p.createdAt === undefined || (Number.isSafeInteger(p.createdAt) && p.createdAt > 0))))
+    || new Set(snapshot.personalExpenses.map(e => e.id)).size !== snapshot.personalExpenses.length)) return false;
+  if (snapshot.personalIncomes !== undefined && (!Array.isArray(snapshot.personalIncomes)
+    || !snapshot.personalIncomes.every(i => i && typeof i.id === 'string' && i.id
+      && validDate(i.date) && positive(i.amount)
+      && typeof i.source === 'string' && i.source.trim() && i.source.length <= 80
+      && (i.description === undefined || (typeof i.description === 'string' && i.description.length <= 200))
+      && (i.fromLoanCash === undefined || typeof i.fromLoanCash === 'boolean')
+      && (i.cashMovementId === undefined || (typeof i.cashMovementId === 'string' && i.cashMovementId.length <= 80))
+      && (i.createdAt === undefined || (Number.isSafeInteger(i.createdAt) && i.createdAt > 0)))
+    || new Set(snapshot.personalIncomes.map(i => i.id)).size !== snapshot.personalIncomes.length)) return false;
   const loansValid = snapshot.loans.every(l => l && typeof l.id === 'string' && l.id && typeof l.person === 'string'
     && l.person.trim() && ['old', 'new'].includes(l.type) && ['week', 'fortnight', 'month'].includes(l.frequency)
     && (l.monthlyRate === undefined || (l.type === 'new' && validRate(l.monthlyRate)))
@@ -296,4 +320,127 @@ export function reportCsv(rows){
   const lines=[reportHeaders.map(escape).join(';'),...rows.map(row=>
     row.map((value,index)=>numericColumns.has(index)?String(value):escape(value)).join(';'))];
   return '\uFEFFsep=;\r\n'+lines.join('\r\n');
+}
+
+export const EXPENSE_WHATSAPP = '929961290';
+export const incomeSources = ['Planilla semanal', 'Planilla quincenal', 'Bonos', 'Ventas streaming', 'Ganancia de préstamos', 'Retiro de caja préstamos', 'Otros ingresos'];
+export const expenseCategories = ['Servicios', 'Bancos / Tarjetas', 'Educación', 'Alimentación', 'Hogar', 'Salud', 'Transporte', 'Otros'];
+export const expenseFrequencies = {month:'Mensual', week:'Semanal', fortnight:'Quincenal', once:'Único'};
+export const isExpenseDone = expense => expense.frequency === 'once' && (expense.payments?.length ?? 0) > 0;
+export const nextExpenseDue = (dueDate, frequency) => frequency === 'once' ? dueDate : due(dueDate, frequency, 1);
+export function daysUntil(fromDate, toDate) {
+  return Math.round((Date.parse(`${toDate}T12:00:00Z`) - Date.parse(`${fromDate}T12:00:00Z`)) / 86400000);
+}
+export function registerExpensePayment(expense, payment) {
+  if (!Number.isSafeInteger(payment.amount) || payment.amount < 1 || payment.amount > 10000000000) {
+    throw new Error('Ingresa un monto de pago válido.');
+  }
+  if (!validDate(payment.date)) throw new Error('Ingresa una fecha de pago válida.');
+  const entry = {
+    id: payment.id,
+    date: payment.date,
+    amount: payment.amount,
+    dueDate: expense.dueDate,
+    ...(payment.note?.trim() ? {note: payment.note.trim()} : {}),
+    createdAt: payment.createdAt ?? Date.now(),
+  };
+  return {
+    ...expense,
+    dueDate: nextExpenseDue(expense.dueDate, expense.frequency),
+    payments: [...(expense.payments ?? []), entry],
+  };
+}
+export function deleteExpensePayment(expense, paymentId) {
+  const payments = expense.payments ?? [];
+  const index = payments.findIndex(item => item.id === paymentId);
+  if (index === -1) return expense;
+  const removed = payments[index];
+  const nextPayments = payments.filter(item => item.id !== paymentId);
+  const revertDue = expense.frequency !== 'once' && index === payments.length - 1 && validDate(removed.dueDate);
+  return {
+    ...expense,
+    dueDate: revertDue ? removed.dueDate : expense.dueDate,
+    payments: nextPayments,
+  };
+}
+export function expensePaymentsInMonth(expenses, yearMonth) {
+  const rows = [];
+  for (const expense of expenses ?? []) {
+    for (const payment of expense.payments ?? []) {
+      if (payment.date.slice(0, 7) === yearMonth) rows.push({expense, payment});
+    }
+  }
+  return rows.sort((a, b) => b.payment.date.localeCompare(a.payment.date)
+    || (b.payment.createdAt ?? 0) - (a.payment.createdAt ?? 0));
+}
+export function monthlyExpenseSummary(expenses, yearMonth, currentDate) {
+  const list = expenses ?? [];
+  const monthPayments = expensePaymentsInMonth(list, yearMonth);
+  const spent = sum(monthPayments, row => row.payment.amount);
+  const currentMonth = currentDate.slice(0, 7);
+  const pendingItems = list.filter(expense => !isExpenseDone(expense)
+    && (expense.dueDate.slice(0, 7) === yearMonth || (yearMonth === currentMonth && expense.dueDate < currentDate)));
+  const pending = sum(pendingItems, expense => expense.amount);
+  const overdueCount = list.filter(expense => !isExpenseDone(expense) && expense.dueDate < currentDate).length;
+  const dueSoonCount = list.filter(expense => !isExpenseDone(expense)
+    && expense.dueDate >= currentDate && daysUntil(currentDate, expense.dueDate) <= 3).length;
+  const totals = new Map();
+  for (const {expense, payment} of monthPayments) {
+    const category = expense.category || 'Otros';
+    totals.set(category, (totals.get(category) ?? 0) + payment.amount);
+  }
+  const byCategory = [...totals.entries()]
+    .map(([category, amount]) => ({category, amount}))
+    .sort((a, b) => b.amount - a.amount || a.category.localeCompare(b.category, 'es'));
+  return {spent, pending, estimatedTotal: spent + pending, overdueCount, dueSoonCount, monthPayments, byCategory};
+}
+export function personalIncomesInMonth(incomes, yearMonth) {
+  return (incomes ?? [])
+    .filter(item => item.date.slice(0, 7) === yearMonth)
+    .sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt ?? 0) - (a.createdAt ?? 0));
+}
+export function monthlyIncomeSummary(incomes, yearMonth) {
+  const monthIncomes = personalIncomesInMonth(incomes, yearMonth);
+  const total = sum(monthIncomes, item => item.amount);
+  const totals = new Map();
+  for (const item of monthIncomes) {
+    const source = item.source || 'Otros ingresos';
+    totals.set(source, (totals.get(source) ?? 0) + item.amount);
+  }
+  const bySource = [...totals.entries()]
+    .map(([source, amount]) => ({source, amount}))
+    .sort((a, b) => b.amount - a.amount || a.source.localeCompare(b.source, 'es'));
+  return {total, monthIncomes, bySource};
+}
+export function expensesCsv(expenses, yearMonth, incomes = []) {
+  const headers = ['Fecha', 'Tipo', 'Concepto', 'Categoría / Origen', 'Frecuencia', 'Vencimiento', 'Monto (S/)', 'Nota'];
+  const escape = value => {
+    let cell = String(value);
+    if (/^[\s]*[=+@-]/.test(cell)) cell = "'" + cell;
+    return '"' + cell.replace(/"/g, '""') + '"';
+  };
+  const incomeRows = personalIncomesInMonth(incomes, yearMonth).map(item => [
+    item.date,
+    'Ingreso',
+    item.description || item.source,
+    item.source,
+    '—',
+    '',
+    reportMoney(item.amount),
+    item.fromLoanCash ? 'Descontado de caja de préstamos' : '',
+  ]);
+  const expenseRows = expensePaymentsInMonth(expenses, yearMonth).map(({expense, payment}) => [
+    payment.date,
+    'Gasto',
+    expense.name,
+    expense.category || 'Otros',
+    expenseFrequencies[expense.frequency] ?? expense.frequency,
+    payment.dueDate || '',
+    '-' + reportMoney(payment.amount),
+    payment.note || '',
+  ]);
+  const rows = [...incomeRows, ...expenseRows].sort((a, b) => b[0].localeCompare(a[0]));
+  const lines = [headers.map(escape).join(';'), ...rows.map(row =>
+    row.map((value, index) => index === 6 ? String(value) : escape(value)).join(';'))];
+  return '\uFEFFsep=;\r\n' + lines.join('\r\n');
 }

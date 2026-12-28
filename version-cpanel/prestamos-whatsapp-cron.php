@@ -80,6 +80,12 @@ try {
         foreach ($data->friends ?? [] as $friend) {
             if (is_string($friend->person ?? null)) $friends[$friend->person] = $friend;
         }
+        $expenses = [];
+        foreach ($data->personalExpenses ?? [] as $expense) {
+            if (is_string($expense->id ?? null)) $expenses[$expense->id] = $expense;
+        }
+        $expensePhone = validPhone((string) ($config['whatsapp_expenses_phone']
+            ?? $config['whatsapp_bot_admin_phone'] ?? '+51929961290')) ?? '+51929961290';
         $now = new DateTimeImmutable('now', new DateTimeZone('America/Lima'));
         $today = $now->format('Y-m-d');
         $hour = (int) $now->format('G');
@@ -96,6 +102,22 @@ try {
                         $key = hash('sha256', 'due:'.$loan->id.':'.$index.':'.$today);
                         $enqueue->execute([$key, $loan->id, $index, $today]);
                     }
+                }
+            }
+            $enqueueExpense = $db->prepare("INSERT IGNORE INTO whatsapp_outbox
+                (message_key, kind, loan_id, due_date, recipient)
+                VALUES (?, 'expense', ?, ?, ?)");
+            foreach ($expenses as $expense) {
+                if (($expense->notifyWhatsapp ?? true) !== true) continue;
+                if (($expense->frequency ?? 'month') === 'once' && !empty($expense->payments)) continue;
+                $dueDate = (string) ($expense->dueDate ?? '');
+                if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $dueDate)) continue;
+                $daysBefore = max(0, min(7, (int) ($expense->notifyDaysBefore ?? 1)));
+                $remindDate = (new DateTimeImmutable($dueDate, new DateTimeZone('UTC')))
+                    ->modify('-'.$daysBefore.' days')->format('Y-m-d');
+                if ($today === $dueDate || ($daysBefore > 0 && $today === $remindDate)) {
+                    $key = hash('sha256', 'expense:'.$expense->id.':'.$dueDate.':'.$today);
+                    $enqueueExpense->execute([$key, 'expense:'.$expense->id, $dueDate, $expensePhone]);
                 }
             }
         }
@@ -124,6 +146,34 @@ try {
                 finish($db, (int) $job['id'], 'skipped', null, null, 'Respuesta del bot no disponible');
                 exit(0);
             }
+        } elseif ($job['kind'] === 'expense') {
+            if ($hour < 9 || $hour >= 20) {
+                finish($db, (int) $job['id'], 'skipped', null, null, 'Fuera del horario de recordatorios');
+                exit(0);
+            }
+            $expenseId = str_starts_with((string) $job['loan_id'], 'expense:')
+                ? substr((string) $job['loan_id'], 8) : '';
+            $expense = $expenses[$expenseId] ?? null;
+            $phone = validPhone((string) ($job['recipient'] ?? '')) ?? $expensePhone;
+            $dueDate = (string) ($expense->dueDate ?? '');
+            if (!$expense || ($expense->notifyWhatsapp ?? true) !== true
+                || (($expense->frequency ?? 'month') === 'once' && !empty($expense->payments))
+                || $dueDate !== (string) ($job['due_date'] ?? '')) {
+                finish($db, (int) $job['id'], 'skipped', $phone, null, 'El gasto ya fue pagado o reprogramado');
+                exit(0);
+            }
+            $name = trim(str_replace('*', '', preg_replace('/[\r\n]+/', ' ', (string) ($expense->name ?? 'Gasto'))));
+            $dueFormatted = date('d/m/Y', strtotime($dueDate));
+            $diffDays = (int) (new DateTimeImmutable($today, new DateTimeZone('UTC')))
+                ->diff(new DateTimeImmutable($dueDate, new DateTimeZone('UTC')))->format('%r%a');
+            $when = $diffDays === 0
+                ? 'vence *hoy* ('.$dueFormatted.')'
+                : ($diffDays === 1 ? 'vence *mañana* ('.$dueFormatted.')' : 'vence el '.$dueFormatted.' (en '.$diffDays.' días)');
+            $message = "Recordatorio de gasto mensual:\n*".$name."* ".money((int) ($expense->amount ?? 0))."\n".$when.'.';
+            $category = trim(preg_replace('/[\r\n]+/', ' ', (string) ($expense->category ?? '')));
+            if ($category !== '') $message .= "\nCategoría: ".$category;
+            $notes = trim(preg_replace('/[\r\n]+/', ' ', (string) ($expense->notes ?? '')));
+            if ($notes !== '') $message .= "\nNota: ".$notes;
         } elseif ($job['kind'] === 'request') {
             $requestId = str_starts_with((string) $job['loan_id'], 'request:')
                 ? substr((string) $job['loan_id'], 8) : '';

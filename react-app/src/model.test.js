@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {appliedPaid, canRenewInterest, cash, due, installmentDate, installmentsOf, loanBalanceBreakdown, monthlyLoanTotals, paymentsOf, portfolioBreakdown, remaining, renewalAmount, renewalBlockedReason, renewalCapital, renewInterestLoan, renewalInterest, reportRows, totalPaid, valid} from './model.js';
+import {appliedPaid, canRenewInterest, cash, deleteExpensePayment, due, expensesCsv, installmentDate, installmentsOf, isExpenseDone, loanBalanceBreakdown, monthlyExpenseSummary, monthlyIncomeSummary, monthlyLoanTotals, paymentsOf, portfolioBreakdown, registerExpensePayment, remaining, renewalAmount, renewalBlockedReason, renewalCapital, renewInterestLoan, renewalInterest, reportRows, totalPaid, valid} from './model.js';
 
 const loan = () => ({id:'monthly',person:'Cliente',type:'new',principal:20000,amount:24000,count:1,
   frequency:'month',issued:'2020-10-30',first:'2020-11-30',payments:[]});
@@ -216,4 +216,63 @@ test('legacy loan uses known capital, and old unassigned receivables retain 20 p
   assert.deepEqual(portfolioBreakdown(data),{capitalPending:30000,interestPending:6000,interestCollected:0});
   const paid={...old,payments:[{id:'p',date:'2020-11-30',amount:12000}]};
   assert.deepEqual(portfolioBreakdown({...data,loans:[paid]}),{capitalPending:20000,interestPending:4000,interestCollected:2000});
+});
+
+test('personal monthly expenses validate, advance due dates on payment, revert on delete, and summarize by month', () => {
+  const luz = {
+    id:'exp-luz', name:'Luz casa Sullana', category:'Servicios', amount:18000,
+    frequency:'month', dueDate:'2026-12-28', notifyWhatsapp:true, notifyDaysBefore:1, notes:'Enosa', payments:[],
+  };
+  const comida = {
+    id:'exp-comida', name:'Comida semanal', category:'Alimentación', amount:25000,
+    frequency:'week', dueDate:'2026-12-27', notifyWhatsapp:true, notifyDaysBefore:0, notes:'', payments:[],
+  };
+  const unico = {
+    id:'exp-unico', name:'Matrícula', category:'Educación', amount:50000,
+    frequency:'once', dueDate:'2026-12-20', notifyWhatsapp:false, notifyDaysBefore:0, notes:'', payments:[],
+  };
+  assert.equal(valid({loans:[], friends:[], personalExpenses:[luz, comida, unico]}), true);
+  assert.equal(valid({loans:[], friends:[], personalExpenses:[{...luz, amount:0}]}), false);
+  assert.equal(valid({loans:[], friends:[], personalExpenses:[{...luz, frequency:'daily'}]}), false);
+
+  const paidLuz = registerExpensePayment(luz, {id:'ep-1', date:'2026-12-27', amount:19500, note:'Subió un poco', createdAt:10});
+  assert.equal(paidLuz.dueDate, '2027-01-28');
+  assert.equal(paidLuz.payments.length, 1);
+  assert.equal(paidLuz.payments[0].dueDate, '2026-12-28');
+
+  const paidUnico = registerExpensePayment(unico, {id:'ep-2', date:'2026-12-20', amount:50000, createdAt:5});
+  assert.equal(isExpenseDone(paidUnico), true);
+  assert.equal(paidUnico.dueDate, '2026-12-20');
+
+  const summary = monthlyExpenseSummary([paidLuz, comida, paidUnico], '2026-12', '2026-12-27');
+  assert.equal(summary.spent, 69500);
+  assert.equal(summary.pending, 25000);
+  assert.equal(summary.estimatedTotal, 94500);
+  assert.equal(summary.overdueCount, 0);
+  assert.equal(summary.dueSoonCount, 1);
+  assert.deepEqual(summary.byCategory, [
+    {category:'Educación', amount:50000},
+    {category:'Servicios', amount:19500},
+  ]);
+
+  const revertedLuz = deleteExpensePayment(paidLuz, 'ep-1');
+  assert.equal(revertedLuz.dueDate, '2026-12-28');
+  assert.equal(revertedLuz.payments.length, 0);
+
+  const incomes = [
+    {id:'inc-1', date:'2026-12-15', source:'Planilla', description:'Sueldo diciembre', amount:250000, createdAt:1},
+    {id:'inc-2', date:'2026-12-22', source:'Ventas streaming', description:'Cuentas Netflix/Disney', amount:45000, createdAt:2},
+    {id:'inc-3', date:'2026-12-26', source:'Ganancia de préstamos', description:'Para completar pagos', amount:30000, fromLoanCash:true, cashMovementId:'cm-1', createdAt:3},
+  ];
+  assert.equal(valid({loans:[], friends:[], personalExpenses:[luz], personalIncomes:incomes}), true);
+  assert.equal(valid({loans:[], friends:[], personalIncomes:[{...incomes[0], amount:0}]}), false);
+  const incSummary = monthlyIncomeSummary(incomes, '2026-12');
+  assert.equal(incSummary.total, 325000);
+  assert.equal(incSummary.bySource[0].source, 'Planilla');
+
+  const csv = expensesCsv([paidLuz, paidUnico], '2026-12', incomes);
+  assert.match(csv, /Luz casa Sullana/);
+  assert.match(csv, /-195\.00/);
+  assert.match(csv, /Ventas streaming/);
+  assert.match(csv, /2500\.00/);
 });

@@ -1,9 +1,9 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
-import {isWeeklyExtension, installmentDate, nextUnpaidIndex, renewalAmount, renewalDue, renewalCapital, renewalBlockedReason, appliedPaid, canRenewInterest, isInterestRenewal, isRefinanceSettlement, renewalInterest, renewInterestLoan, cash, cents, dateFormat, download, due, installmentWithInterest, installmentsOf, loanBalanceBreakdown, portfolioBreakdown, money, monthlyLoanTotals, opening, paidOffClients, paymentsOf, remaining, reportCsv, reportLoanEntries, reportRows, sum, today, totalPaid, valid, validDate, validRate, whatsappNumber, withFriends} from './model.js';
+import {appliedPaid, canRenewInterest, cash, cents, dateFormat, daysUntil, deleteExpensePayment, download, due, expenseCategories, expenseFrequencies, expensesCsv, incomeSources, installmentDate, installmentWithInterest, installmentsOf, isExpenseDone, isInterestRenewal, isRefinanceSettlement, isWeeklyExtension, loanBalanceBreakdown, money, monthlyExpenseSummary, monthlyIncomeSummary, monthlyLoanTotals, nextExpenseDue, nextUnpaidIndex, opening, paidOffClients, paymentsOf, portfolioBreakdown, registerExpensePayment, remaining, renewInterestLoan, renewalAmount, renewalBlockedReason, renewalCapital, renewalDue, renewalInterest, reportCsv, reportLoanEntries, reportRows, sum, today, totalPaid, valid, validDate, validRate, whatsappNumber, withFriends} from './model.js';
 
 const empty = {loans:[], friends:[]};
 const key = 'mis-prestamos-v1';
-const routes = [['panel','Panel principal'],['clientes','Clientes'],['nuevo','Préstamos'],['calendario','Calendario'],['pagos','Pagos'],['comprobantes','Comprobantes'],['solicitudes','Solicitudes'],['morosidad','Morosidad'],['reportes','Reportes'],['respaldo','Respaldo']];
+const routes = [['panel','Panel principal'],['clientes','Clientes'],['nuevo','Préstamos'],['calendario','Calendario'],['pagos','Pagos'],['comprobantes','Comprobantes'],['solicitudes','Solicitudes'],['morosidad','Morosidad'],['reportes','Reportes'],['gastos','Ingresos y gastos']];
 const frequencyNames = {week:'Semanal',fortnight:'Quincenal',month:'Mensual'};
 const monthNames = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
 const paymentPeriods = [['range','Fechas'],['today','Hoy'],['week','Semana'],['month','Mes'],['year','Año']];
@@ -14,6 +14,8 @@ const datePlusDays = (value,days) => { const date=new Date(`${value}T12:00:00Z`)
 const loanLabel = (loan,index) => `${loan.person} · N.º ${index+1} · ${frequencyNames[loan.frequency]} · ${dateFormat(isWeeklyExtension(loan)?installmentDate(loan,Math.min(nextUnpaidIndex(loan),loan.count-1)):loan.first)} · ${money(remaining(loan))} pendiente`;
 const initialLoan = () => ({person:'',type:'new',principal:'',refinanceLoanId:'',issued:today(),frequency:'week',count:'4',amount:'',first:firstDue(today(),'week')});
 const initialPayment = () => ({loanId:'',amount:'',date:today(),kind:'regular'});
+const initialExpense = () => ({id:null,name:'',category:'Servicios',amount:'',frequency:'month',dueDate:today(),notifyWhatsapp:true,notifyDaysBefore:'1',notes:''});
+const initialIncome = () => ({id:null,date:today(),source:'Planilla semanal',description:'',amount:'',fromLoanCash:false});
 
 function initialData() {
   const server = window.__PRESTAMOS_BOOTSTRAP__;
@@ -161,6 +163,14 @@ export default function App() {
   const [analyzingProofId,setAnalyzingProofId] = useState(null);
   const [deletingProofId,setDeletingProofId] = useState(null);
   const [proofConfirm,setProofConfirm] = useState(null);
+  const [expenseMonth,setExpenseMonth] = useState(() => today().slice(0,7));
+  const [expenseForm,setExpenseForm] = useState(null);
+  const [incomeForm,setIncomeForm] = useState(null);
+  const [payingExpense,setPayingExpense] = useState(null);
+  const expenseFormElement = useRef(null);
+  const expenseNameInput = useRef(null);
+  const incomeFormElement = useRef(null);
+  const incomeAmountInput = useRef(null);
 
   useEffect(() => { const change = () => setRoute(location.hash.slice(1) || 'panel'); window.addEventListener('hashchange',change); return () => window.removeEventListener('hashchange',change); }, []);
   useEffect(() => {
@@ -681,9 +691,173 @@ export default function App() {
     }
   }
 
+  const expenses = data?.personalExpenses ?? [];
+  const incomes = data?.personalIncomes ?? [];
+  const expenseSummary = useMemo(() => monthlyExpenseSummary(expenses, expenseMonth, current), [expenses, expenseMonth, current]);
+  const incomeSummary = useMemo(() => monthlyIncomeSummary(incomes, expenseMonth), [incomes, expenseMonth]);
+  const monthlyBalance = incomeSummary.total - expenseSummary.spent;
+  const monthlyProjected = incomeSummary.total - expenseSummary.estimatedTotal;
+  const urgentExpenseCount = expenses.filter(expense => !isExpenseDone(expense) && expense.dueDate <= current).length;
+  const sortedExpenses = useMemo(() => [...expenses].sort((a, b) => {
+    const doneDiff = Number(isExpenseDone(a)) - Number(isExpenseDone(b));
+    return doneDiff || a.dueDate.localeCompare(b.dueDate) || a.name.localeCompare(b.name, 'es');
+  }), [expenses]);
+  const isLoanCashSource = source => source === 'Ganancia de préstamos' || source === 'Retiro de caja préstamos';
+
+  function openIncomeForm(income = null) {
+    setExpenseForm(null);
+    setIncomeForm(income ? {
+      id: income.id,
+      date: income.date,
+      source: income.source || 'Planilla semanal',
+      description: income.description ?? '',
+      amount: (income.amount / 100).toFixed(2),
+      fromLoanCash: Boolean(income.fromLoanCash),
+    } : initialIncome());
+    requestAnimationFrame(() => {
+      incomeFormElement.current?.scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'});
+      incomeAmountInput.current?.focus({preventScroll:true});
+    });
+  }
+  async function saveIncome(event) {
+    event.preventDefault();
+    const amount = cents(incomeForm.amount);
+    if (!Number.isSafeInteger(amount) || amount < 1 || amount > 10000000000) return flash('Ingresa un monto de ingreso válido mayor que cero.');
+    if (!validDate(incomeForm.date)) return flash('Selecciona una fecha válida.');
+    const source = incomeForm.source.trim();
+    if (!source) return flash('Selecciona el origen del ingreso.');
+    const description = incomeForm.description.trim();
+    const existing = incomeForm.id ? incomes.find(item => item.id === incomeForm.id) : null;
+    const deductLoanCash = Boolean(incomeForm.fromLoanCash) && isLoanCashSource(source);
+    let nextCashMovements = [...(data.cashMovements ?? [])];
+    let cashMovementId = existing?.cashMovementId;
+    if (deductLoanCash) {
+      const movementDesc = `Retiro personal (${source})${description ? `: ${description}` : ''}`.slice(0, 200);
+      if (cashMovementId && nextCashMovements.some(m => m.id === cashMovementId)) {
+        nextCashMovements = nextCashMovements.map(m => m.id === cashMovementId ? {...m, amount, date: incomeForm.date, description: movementDesc} : m);
+      } else {
+        cashMovementId = crypto.randomUUID();
+        nextCashMovements.push({id: cashMovementId, type: 'expense', amount, date: incomeForm.date, description: movementDesc});
+      }
+    } else if (cashMovementId) {
+      nextCashMovements = nextCashMovements.filter(m => m.id !== cashMovementId);
+      cashMovementId = undefined;
+    }
+    const item = {
+      id: existing?.id ?? crypto.randomUUID(),
+      date: incomeForm.date,
+      source,
+      description,
+      amount,
+      ...(deductLoanCash ? {fromLoanCash: true, cashMovementId} : {}),
+      createdAt: existing?.createdAt ?? Date.now(),
+    };
+    const nextIncomes = existing
+      ? incomes.map(entry => entry.id === existing.id ? item : entry)
+      : [...incomes, item];
+    const next = {...data, personalIncomes: nextIncomes, cashMovements: nextCashMovements};
+    if (cash(next) < 0) return flash('El retiro supera la caja disponible de préstamos.');
+    if (await commit(next, existing ? 'Ingreso actualizado.' : 'Ingreso registrado.')) {
+      setIncomeForm(null);
+    }
+  }
+  async function deleteIncome(income) {
+    const extra = income.cashMovementId ? ' También se revertirá el egreso vinculado en la caja de préstamos.' : '';
+    if (!confirm(`¿Eliminar el ingreso de ${money(income.amount)} (${income.source}) del ${dateFormat(income.date)}?${extra}`)) return;
+    const nextCashMovements = income.cashMovementId
+      ? (data.cashMovements ?? []).filter(m => m.id !== income.cashMovementId)
+      : data.cashMovements;
+    const next = {
+      ...data,
+      personalIncomes: incomes.filter(item => item.id !== income.id),
+      ...(nextCashMovements !== undefined ? {cashMovements: nextCashMovements} : {}),
+    };
+    await commit(next, 'Ingreso eliminado.');
+  }
+
+  function openExpenseForm(expense = null) {
+    setIncomeForm(null);
+    setExpenseForm(expense ? {
+      id: expense.id,
+      name: expense.name,
+      category: expense.category || 'Servicios',
+      amount: (expense.amount / 100).toFixed(2),
+      frequency: expense.frequency,
+      dueDate: expense.dueDate,
+      notifyWhatsapp: expense.notifyWhatsapp !== false,
+      notifyDaysBefore: String(expense.notifyDaysBefore ?? 1),
+      notes: expense.notes ?? '',
+    } : initialExpense());
+    requestAnimationFrame(() => {
+      expenseFormElement.current?.scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'});
+      expenseNameInput.current?.focus({preventScroll:true});
+    });
+  }
+  async function saveExpense(event) {
+    event.preventDefault();
+    const name = expenseForm.name.trim();
+    if (!name) return flash('Escribe el nombre del gasto.');
+    const amount = cents(expenseForm.amount);
+    if (!Number.isSafeInteger(amount) || amount < 1 || amount > 10000000000) return flash('Ingresa un monto válido mayor que cero.');
+    if (!validDate(expenseForm.dueDate)) return flash('Selecciona una fecha de vencimiento válida.');
+    const notifyDaysBefore = Math.max(0, Math.min(7, Number(expenseForm.notifyDaysBefore) || 0));
+    const existing = expenseForm.id ? expenses.find(item => item.id === expenseForm.id) : null;
+    const item = {
+      id: existing?.id ?? crypto.randomUUID(),
+      name,
+      category: expenseForm.category || 'Otros',
+      amount,
+      frequency: expenseForm.frequency,
+      dueDate: expenseForm.dueDate,
+      notifyWhatsapp: Boolean(expenseForm.notifyWhatsapp),
+      notifyDaysBefore,
+      notes: expenseForm.notes.trim(),
+      payments: existing?.payments ?? [],
+    };
+    const nextExpenses = existing
+      ? expenses.map(entry => entry.id === existing.id ? item : entry)
+      : [...expenses, item];
+    if (await commit({...data, personalExpenses: nextExpenses}, existing ? 'Gasto actualizado.' : 'Gasto registrado.')) {
+      setExpenseForm(null);
+    }
+  }
+  async function deleteExpense(expense) {
+    if (!confirm(`¿Eliminar el gasto «${expense.name}»${expense.payments?.length ? ' y su historial de pagos' : ''}?`)) return;
+    await commit({...data, personalExpenses: expenses.filter(item => item.id !== expense.id)}, 'Gasto eliminado.');
+  }
+  async function confirmPayExpense(event) {
+    event.preventDefault();
+    if (!payingExpense) return;
+    const target = expenses.find(item => item.id === payingExpense.expense.id);
+    if (!target) { setPayingExpense(null); return flash('El gasto ya no está disponible.'); }
+    const amount = cents(payingExpense.amount);
+    if (!Number.isSafeInteger(amount) || amount < 1 || amount > 10000000000) return flash('Ingresa un monto pagado válido.');
+    if (!validDate(payingExpense.date)) return flash('Selecciona una fecha de pago válida.');
+    try {
+      const updated = registerExpensePayment(target, {
+        id: crypto.randomUUID(),
+        date: payingExpense.date,
+        amount,
+        note: payingExpense.note,
+        createdAt: Date.now(),
+      });
+      const nextExpenses = expenses.map(item => item.id === target.id ? updated : item);
+      if (await commit({...data, personalExpenses: nextExpenses}, `Pago de «${target.name}» registrado.`)) {
+        setPayingExpense(null);
+      }
+    } catch (error) {
+      flash(error.message);
+    }
+  }
+  async function removeExpensePayment(expense, payment) {
+    if (!confirm(`¿Eliminar el pago de ${money(payment.amount)} de «${expense.name}» del ${dateFormat(payment.date)}?`)) return;
+    const updated = deleteExpensePayment(expense, payment.id);
+    await commit({...data, personalExpenses: expenses.map(item => item.id === expense.id ? updated : item)}, 'Pago eliminado.');
+  }
+
   return <div className={`app-shell${menuOpen?'':' menu-collapsed'}`}>
     {isMobile&&menuOpen&&<div className="menu-backdrop" onClick={()=>setMenuOpen(false)} aria-hidden="true" />}
-    <aside id="main-menu" inert={!menuOpen} aria-label="Menú principal"><div className="brand"><span className="brand-mark">S/</span><span>Mis préstamos</span></div><nav>{routes.filter(([id])=>server||id!=='solicitudes').map(([id,label])=><a key={id} href={'#'+id} aria-current={route===id?'page':undefined} onClick={()=>{if(isMobile)setMenuOpen(false);}}>{label}{id==='solicitudes'&&pendingRequestCount>0&&<span className="nav-request-count" role="status" aria-label={`${pendingRequestCount} solicitudes pendientes`}>{pendingRequestCount}</span>}</a>)}</nav>
+    <aside id="main-menu" inert={!menuOpen} aria-label="Menú principal"><div className="brand"><span className="brand-mark">S/</span><span>Mis préstamos</span></div><nav>{routes.filter(([id])=>server||id!=='solicitudes').map(([id,label])=><a key={id} href={'#'+id} aria-current={route===id?'page':undefined} onClick={()=>{if(isMobile)setMenuOpen(false);}}>{label}{id==='solicitudes'&&pendingRequestCount>0&&<span className="nav-request-count" role="status" aria-label={`${pendingRequestCount} solicitudes pendientes`}>{pendingRequestCount}</span>}{id==='gastos'&&urgentExpenseCount>0&&<span className="nav-request-count" role="status" aria-label={`${urgentExpenseCount} gastos por pagar hoy o vencidos`}>{urgentExpenseCount}</span>}</a>)}</nav>
       {server&&<form method="post"><input type="hidden" name="token" value={server.token}/><button name="logout" value="1">Cerrar sesión</button></form>}</aside>
     <main><header><div className="page-heading"><button className="menu-toggle" type="button" onClick={()=>setMenuOpen(open=>!open)} aria-label={menuOpen?'Ocultar menú':'Mostrar menú'} aria-controls="main-menu" aria-expanded={menuOpen}><span aria-hidden="true">☰</span></button><h1 className={route==='panel'?'panel-title':''}>{routes.find(([id])=>id===route)?.[1]??'Panel principal'}</h1></div><time dateTime={current}>{new Intl.DateTimeFormat('es-PE',{dateStyle:'long',timeZone:'America/Lima'}).format(new Date())}</time></header>
       {notice&&<p className="notice" role="status">{notice}</p>}
@@ -784,7 +958,138 @@ export default function App() {
         {!loans.length&&<p className="muted">Todavía no hay préstamos registrados.</p>}
         {reportLoanEntries(loans).map(({loan,number})=><details className="loan-accordion" key={loan.id}><summary><span>N.º {number} · {loan.person} · {frequencyNames[loan.frequency]} · {loan.issued?dateFormat(loan.issued):'Sin fecha de desembolso'}</span><strong>{remaining(loan)?`${money(remaining(loan))} pendiente`:'Pagado'}</strong></summary><div className="loan-accordion-body"><Table headers={['Vence','Cuota','Pendiente']} rows={schedule.filter(item=>item.loan.id===loan.id).map(item=>[dateFormat(item.date),money(item.amount),money(item.left)])} emptyText="Sin cuotas"/></div></details>)}
       </section>}
-      {route==='respaldo'&&<section><h2>Respaldo</h2><p>Los datos se guardan en la base de datos del hosting. Puedes descargar una copia de respaldo.</p><button onClick={()=>download(`prestamos-${current}.json`,JSON.stringify(data,null,2),'application/json')}>Descargar copia</button><label>Restaurar una copia<input type="file" accept=".json,application/json" onChange={event=>{restore(event.target.files[0]);event.target.value='';}}/></label></section>}
+      {route==='gastos'&&<>
+        <section>
+          <div className="section-head">
+            <div>
+              <h2>Control de ingresos y gastos</h2>
+              <p className="muted">Registra tus ingresos (planilla, bonos, streaming, ganancia o retiro de préstamos) y tus gastos con vencimiento. Los recordatorios automáticos se envían por WhatsApp al <strong>929 961 290</strong>.</p>
+            </div>
+            <div className="expense-header-controls">
+              <label className="expense-month-picker">Mes<input type="month" value={expenseMonth} onChange={event=>setExpenseMonth(event.target.value || today().slice(0,7))}/></label>
+              <button type="button" className="btn-excel" onClick={()=>download(`ingresos-gastos-${expenseMonth}.csv`,expensesCsv(expenses,expenseMonth,incomes),'text/csv;charset=utf-8')}>Exportar Excel</button>
+            </div>
+          </div>
+          <div className="metrics">
+            <Metric label="Ingresos del mes" value={money(incomeSummary.total)} detail={`${incomeSummary.monthIncomes.length} ingreso(s) registrado(s)`}/>
+            <Metric label="Gastado en el mes" value={money(expenseSummary.spent)} detail={`Pendiente: ${money(expenseSummary.pending)}`}/>
+            <Metric label="Saldo del mes" value={money(monthlyBalance)} detail={`Tras pendientes: ${money(monthlyProjected)}`} accent/>
+            <Metric label="Alertas de vencimiento" value={`${expenseSummary.overdueCount + expenseSummary.dueSoonCount}`} detail={`${expenseSummary.overdueCount} vencido(s) · ${expenseSummary.dueSoonCount} próximo(s)`}/>
+          </div>
+        </section>
+        <section>
+          <div className="section-head">
+            <h2>Ingresos en {expenseMonth}</h2>
+            <button type="button" onClick={()=>openIncomeForm()}>Nuevo ingreso</button>
+          </div>
+          {incomeForm&&<form ref={incomeFormElement} className="client-form expense-form" onSubmit={saveIncome}>
+            <h3>{incomeForm.id ? 'Editar ingreso' : 'Nuevo ingreso'}</h3>
+            <div className="form-grid">
+              <label>Origen del ingreso<select value={incomeForm.source} onChange={event=>setIncomeForm(form=>({...form,source:event.target.value,fromLoanCash:isLoanCashSource(event.target.value)?form.fromLoanCash:false}))}>{[...new Set([incomeForm.source,...incomeSources])].filter(Boolean).map(source=><option key={source} value={source}>{source}</option>)}</select></label>
+              <label>Monto (S/)<input ref={incomeAmountInput} type="number" min=".01" step=".01" max="100000000" required value={incomeForm.amount} onChange={event=>setIncomeForm(form=>({...form,amount:event.target.value}))}/></label>
+              <label>Fecha<input type="date" min="1900-01-01" max={current} required value={incomeForm.date} onChange={event=>setIncomeForm(form=>({...form,date:event.target.value}))}/></label>
+              <label className="client-name">Descripción (opcional)<input value={incomeForm.description} maxLength={200} placeholder="Ej. Sueldo planilla, cuentas Netflix/Disney, retiro para completar Caja Piura" onChange={event=>setIncomeForm(form=>({...form,description:event.target.value}))}/></label>
+            </div>
+            {isLoanCashSource(incomeForm.source)&&<label className="consent-line"><input type="checkbox" checked={Boolean(incomeForm.fromLoanCash)} onChange={event=>setIncomeForm(form=>({...form,fromLoanCash:event.target.checked}))}/><span>Descontar también de la caja de préstamos (caja disponible: {money(cash(data))})</span></label>}
+            <div className="buttons"><button disabled={saving}>{incomeForm.id ? 'Guardar cambios' : 'Guardar ingreso'}</button><button type="button" className="secondary" onClick={()=>setIncomeForm(null)}>Cancelar</button></div>
+          </form>}
+          {incomeSummary.bySource.length>0&&<div className="expense-categories income-sources-grid">
+            {incomeSummary.bySource.map(({source,amount})=><div className="expense-category-card income-card" key={source}><span>{source}</span><strong>+{money(amount)}</strong></div>)}
+          </div>}
+          <Table className="expenses-table" headers={['Fecha','Origen','Descripción','Monto','Caja préstamos','Acciones']}
+            rows={incomeSummary.monthIncomes.map(income=>[
+              dateFormat(income.date),
+              <strong>{income.source}</strong>,
+              income.description || '—',
+              <span key="amt" className="income-amount">+{money(income.amount)}</span>,
+              income.fromLoanCash ? 'Descontado de caja' : 'Solo personal',
+              <div className="buttons" key={income.id}>
+                <button type="button" className="secondary" disabled={saving} onClick={()=>openIncomeForm(income)}>Editar</button>
+                <button type="button" className="danger-soft" disabled={saving} onClick={()=>deleteIncome(income)}>Eliminar</button>
+              </div>,
+            ])}
+            emptyText={`Todavía no hay ingresos registrados en ${expenseMonth}. Pulsa «Nuevo ingreso» para registrar planilla, bonos, ventas streaming o ganancia de préstamos.`}/>
+        </section>
+        <section>
+          <div className="section-head">
+            <h2>Gastos programados</h2>
+            <button type="button" className="btn-expense" onClick={()=>openExpenseForm()}>Nuevo gasto</button>
+          </div>
+          {expenseForm&&<form ref={expenseFormElement} className="client-form expense-form" onSubmit={saveExpense}>
+            <h3>{expenseForm.id ? 'Editar gasto' : 'Nuevo gasto'}</h3>
+            <div className="form-grid">
+              <label className="client-name">Nombre del gasto<input ref={expenseNameInput} value={expenseForm.name} required maxLength={120} placeholder="Ej. Luz casa Sullana, Gas Natural, Scotiabank, Colegio Adrián, Comida semanal" onChange={event=>setExpenseForm(form=>({...form,name:event.target.value}))}/></label>
+              <label>Categoría<select value={expenseForm.category} onChange={event=>setExpenseForm(form=>({...form,category:event.target.value}))}>{expenseCategories.map(category=><option key={category} value={category}>{category}</option>)}</select></label>
+              <label>Monto estimado (S/)<input type="number" min=".01" step=".01" max="100000000" required value={expenseForm.amount} onChange={event=>setExpenseForm(form=>({...form,amount:event.target.value}))}/></label>
+              <label>Frecuencia<select value={expenseForm.frequency} onChange={event=>setExpenseForm(form=>({...form,frequency:event.target.value}))}>{Object.entries(expenseFrequencies).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
+              <label>Fecha de vencimiento<input type="date" min="1900-01-01" max="2200-12-31" required value={expenseForm.dueDate} onChange={event=>setExpenseForm(form=>({...form,dueDate:event.target.value}))}/></label>
+              <label>Avisar por WhatsApp (929961290)<select value={expenseForm.notifyDaysBefore} disabled={!expenseForm.notifyWhatsapp} onChange={event=>setExpenseForm(form=>({...form,notifyDaysBefore:event.target.value}))}>
+                <option value="0">El mismo día del vencimiento</option>
+                <option value="1">1 día antes y el mismo día</option>
+                <option value="2">2 días antes y el mismo día</option>
+                <option value="3">3 días antes y el mismo día</option>
+              </select></label>
+              <label className="client-name">Nota (opcional)<input value={expenseForm.notes} maxLength={200} placeholder="Ej. N.º de suministro, cuenta o detalle" onChange={event=>setExpenseForm(form=>({...form,notes:event.target.value}))}/></label>
+            </div>
+            <label className="consent-line"><input type="checkbox" checked={Boolean(expenseForm.notifyWhatsapp)} onChange={event=>setExpenseForm(form=>({...form,notifyWhatsapp:event.target.checked}))}/><span>Activar recordatorio automático al WhatsApp 929 961 290</span></label>
+            <div className="buttons"><button disabled={saving}>{expenseForm.id ? 'Guardar cambios' : 'Guardar gasto'}</button><button type="button" className="secondary" onClick={()=>setExpenseForm(null)}>Cancelar</button></div>
+          </form>}
+          <Table className="expenses-table" headers={['Gasto','Categoría','Frecuencia','Monto','Vencimiento','Estado','WhatsApp','Acciones']}
+            rows={sortedExpenses.map(expense=>{
+              const done = isExpenseDone(expense);
+              const diff = daysUntil(current, expense.dueDate);
+              const status = done
+                ? <span className="expense-badge paid">Pagado</span>
+                : diff < 0
+                  ? <span className="expense-badge overdue">Vencido ({Math.abs(diff)} d)</span>
+                  : diff === 0
+                    ? <span className="expense-badge today">Vence hoy</span>
+                    : diff <= 3
+                      ? <span className="expense-badge soon">En {diff} día{diff===1?'':'s'}</span>
+                      : <span className="expense-badge ok">Al día</span>;
+              const waInfo = expense.notifyWhatsapp === false
+                ? 'Desactivado'
+                : (expense.notifyDaysBefore ?? 1) === 0
+                  ? 'Mismo día'
+                  : `${expense.notifyDaysBefore ?? 1} d antes y hoy`;
+              return [
+                <span key="name"><strong>{expense.name}</strong>{expense.notes&&<small className="loan-request-secondary">{expense.notes}</small>}</span>,
+                expense.category || 'Otros',
+                expenseFrequencies[expense.frequency] ?? expense.frequency,
+                money(expense.amount),
+                dateFormat(expense.dueDate),
+                status,
+                waInfo,
+                <div className="buttons" key={expense.id}>
+                  {!done&&<button type="button" disabled={saving} onClick={()=>setPayingExpense({expense,amount:(expense.amount/100).toFixed(2),date:current,note:''})}>Marcar pagado</button>}
+                  <button type="button" className="secondary" disabled={saving} onClick={()=>openExpenseForm(expense)}>Editar</button>
+                  <button type="button" className="danger-soft" disabled={saving} onClick={()=>deleteExpense(expense)}>Eliminar</button>
+                </div>,
+              ];
+            })}
+            emptyText="Todavía no tienes gastos registrados. Pulsa «Nuevo gasto» para agregar luz, gas natural, Scotiabank, colegio, comida semanal, etc."/>
+        </section>
+        {expenseSummary.byCategory.length>0&&<section>
+          <h2>Resumen por categoría ({expenseMonth})</h2>
+          <div className="expense-categories">
+            {expenseSummary.byCategory.map(({category,amount})=><div className="expense-category-card" key={category}><span>{category}</span><strong>{money(amount)}</strong></div>)}
+          </div>
+        </section>}
+        <section>
+          <h2>Pagos realizados en {expenseMonth}</h2>
+          <Table headers={['Fecha de pago','Gasto','Categoría','Vencimiento','Monto pagado','Nota','Acciones']}
+            rows={expenseSummary.monthPayments.map(({expense,payment})=>[
+              dateFormat(payment.date),
+              expense.name,
+              expense.category || 'Otros',
+              payment.dueDate ? dateFormat(payment.dueDate) : '—',
+              money(payment.amount),
+              payment.note || '—',
+              <button key={payment.id} type="button" className="danger-soft" disabled={saving} onClick={()=>removeExpensePayment(expense,payment)}>Eliminar</button>,
+            ])}
+            emptyText={`No hay pagos de gastos registrados en ${expenseMonth}.`}/>
+        </section>
+      </>}
       </>}
     </main>
     {proofConfirm&&<div className="modal-backdrop" onClick={()=>!saving&&setProofConfirm(null)}>
@@ -838,6 +1143,19 @@ export default function App() {
       </form>}
       <Table headers={['Fecha','Movimiento','Monto','Descripción','Acciones']} rows={[...(data?.cashMovements??[])].reverse().map(movement=>[dateFormat(movement.date),movement.type==='income'?'Ingreso':'Egreso',(movement.type==='income'?'+':'-')+money(movement.amount),movement.description?.trim()||'—',<div className="buttons" key={movement.id}><button disabled={saving} onClick={()=>editCashMovement(movement)}>Editar</button><button className="danger-soft" disabled={saving} onClick={()=>deleteCashMovement(movement)}>Eliminar</button></div>])} emptyText="No hay movimientos de caja."/>
     </div></div>}
+    {payingExpense&&<div className="modal-backdrop" onClick={()=>!saving&&setPayingExpense(null)}>
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="pay-expense-title" onClick={event=>event.stopPropagation()}>
+        <div className="section-head"><h2 id="pay-expense-title">Registrar pago de gasto</h2><button type="button" className="secondary" disabled={saving} onClick={()=>setPayingExpense(null)}>Cerrar</button></div>
+        <p><strong>{payingExpense.expense.name}</strong> · Vencimiento: {dateFormat(payingExpense.expense.dueDate)}</p>
+        {payingExpense.expense.frequency!=='once'&&<p className="muted">Al guardar, el próximo vencimiento pasará automáticamente al <strong>{dateFormat(nextExpenseDue(payingExpense.expense.dueDate, payingExpense.expense.frequency))}</strong>.</p>}
+        <form onSubmit={confirmPayExpense}>
+          <label>Monto pagado (S/)<input type="number" min=".01" step=".01" max="100000000" required value={payingExpense.amount} onChange={event=>setPayingExpense(item=>({...item,amount:event.target.value}))}/></label>
+          <label>Fecha de pago<input type="date" min="1900-01-01" max={current} required value={payingExpense.date} onChange={event=>setPayingExpense(item=>({...item,date:event.target.value}))}/></label>
+          <label>Nota (opcional)<input maxLength={200} value={payingExpense.note} placeholder="Ej. Pagado con Yape / tarjeta / efectivo" onChange={event=>setPayingExpense(item=>({...item,note:event.target.value}))}/></label>
+          <div className="buttons"><button disabled={saving}>Confirmar pago</button><button type="button" className="secondary" disabled={saving} onClick={()=>setPayingExpense(null)}>Cancelar</button></div>
+        </form>
+      </div>
+    </div>}
     {managedClient&&<div className="modal-backdrop" onClick={()=>setManagedClient(null)}><div className="modal wide" onClick={event=>event.stopPropagation()}><div className="section-head"><h2>{managedClient}</h2><button onClick={()=>setManagedClient(null)}>Cerrar</button></div><button onClick={()=>{resetLoan();setLoanForm(form=>({...form,person:managedClient}));setManagedClient(null);location.hash='nuevo';}}>Nuevo préstamo</button><p>Saldo pendiente: {money(sum(loans.filter(loan=>loan.person===managedClient),remaining))}</p>{reportLoanEntries(loans).filter(({loan})=>loan.person===managedClient).map(({loan})=><article key={loan.id}><h3>{loan.person} · {frequencyNames[loan.frequency]}</h3><p>Saldo pendiente: {money(remaining(loan))} · Cuota: {money(loan.amount)}</p><div className="buttons"><button onClick={()=>openLoan(loan)}>Editar préstamo</button><button className="danger-soft" disabled={loan.payments.length>0} onClick={()=>deleteLoan(loan)}>Eliminar préstamo</button>{remaining(loan)>0&&<button onClick={()=>{const option=payable.find(item=>item.loan.id===loan.id);setPaymentText(option?.label??'');setPaymentForm({loanId:loan.id,amount:'',date:current});setManagedClient(null);location.hash='pagos';}}>Registrar abono</button>}</div><Table headers={['Vence','Cuota','Pendiente']} rows={schedule.filter(item=>item.loan.id===loan.id).map(item=>[dateFormat(item.date),money(item.amount),money(item.left)])} emptyText="Sin cuotas"/></article>)}{!loans.some(loan=>loan.person===managedClient)&&<p>Este cliente no tiene préstamos registrados.</p>}</div></div>}
   </div>;
 }
